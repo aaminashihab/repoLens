@@ -1,275 +1,339 @@
 // ─── RepoLens Frontend — TypeScript ───────────────────────────────────────────
-// Compiled to static/app.js by tsc. No framework. No runtime dependencies.
-// Backend API: FastAPI at /verify, /index-repository, /indexes, /ask/stream, /health
+// Compiled to static/app.js by tsc. No framework, no runtime dependencies.
+// Backend API (unchanged): GET /health, GET /indexes, POST /index-repository,
+// GET|DELETE /index-repository/{id}, POST /verify.
+//
+// All server-provided text is inserted with textContent / Text nodes.
+// innerHTML is never used with server data.
 
-declare const marked: { parse(src: string): string; setOptions?: (opts: Record<string, unknown>) => void } | undefined;
-declare const hljs: { highlightElement(el: Element): void; highlightAuto(code: string): { value: string }; getLanguage(lang: string): unknown; highlight(code: string, opts: { language: string }): { value: string } } | undefined;
-declare const DOMPurify: { sanitize(dirty: string): string } | undefined;
+// Optional syntax highlighter (CDN). The UI works fully without it.
+declare const hljs: {
+  highlightElement(el: Element): void;
+  getLanguage(lang: string): unknown;
+} | undefined;
 
-// ─── External Library Helpers & Safe Fallbacks ─────────────────────────────
+// ─── Small DOM helpers ────────────────────────────────────────────────────────
 
-function safeSanitize(dirty: string): string {
-  if (typeof DOMPurify !== "undefined" && DOMPurify && typeof DOMPurify.sanitize === "function") {
-    return DOMPurify.sanitize(dirty);
+type Child = Node | string | null | undefined | false;
+type Props = Record<string, string | boolean | undefined>;
+
+function h<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  props: Props = {},
+  ...children: Child[]
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (value === undefined || value === false) continue;
+    if (key === "class") node.className = value as string;
+    else if (value === true) node.setAttribute(key, "");
+    else node.setAttribute(key, value);
   }
-  const div = document.createElement("div");
-  div.textContent = dirty;
-  return div.innerHTML;
+  for (const child of children) {
+    if (child) node.append(child); // strings become Text nodes, never parsed as HTML
+  }
+  return node;
 }
 
-function safeParseMarkdown(markdownText: string): string {
-  if (typeof marked !== "undefined" && marked && typeof marked.parse === "function") {
-    return safeSanitize(marked.parse(markdownText));
-  }
-  return safeSanitize(markdownText);
+function $<T extends HTMLElement>(id: string): T {
+  const node = document.getElementById(id) as T | null;
+  if (!node) throw new Error(`Element #${id} not found`);
+  return node;
 }
+
+type Shape = [string, Record<string, string>];
+const ICONS: Record<string, Shape[]> = {
+  "circle-check": [["circle", { cx: "12", cy: "12", r: "9" }], ["path", { d: "M8 12.5l2.7 2.7L16 9.8" }]],
+  "circle-x":     [["circle", { cx: "12", cy: "12", r: "9" }], ["path", { d: "M9.2 9.2l5.6 5.6M14.8 9.2l-5.6 5.6" }]],
+  "circle-help":  [["circle", { cx: "12", cy: "12", r: "9" }], ["path", { d: "M9.8 9.6a2.3 2.3 0 014.4.8c0 1.5-2.2 1.9-2.2 3.3M12 16.8h.01" }]],
+  alert:          [["circle", { cx: "12", cy: "12", r: "9" }], ["path", { d: "M12 7.5v5.5M12 16.5h.01" }]],
+  check:          [["path", { d: "M5 12.5l4.5 4.5L19 7.5" }]],
+  x:              [["path", { d: "M6 6l12 12M18 6L6 18" }]],
+  chevron:        [["path", { d: "M9 6l6 6-6 6" }]],
+  copy:           [["rect", { x: "9", y: "9", width: "11", height: "11", rx: "2" }], ["path", { d: "M5 15V6a2 2 0 012-2h9" }]],
+  trash:          [["path", { d: "M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 002 2h6a2 2 0 002-2l1-12M9 7V4h6v3" }]],
+  sun:            [["circle", { cx: "12", cy: "12", r: "4" }], ["path", { d: "M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6L7 7M17 17l1.4 1.4M18.4 5.6L17 7M7 17l-1.4 1.4" }]],
+  moon:           [["path", { d: "M20 14.5A8 8 0 019.5 4a8 8 0 1010.5 10.5z" }]],
+};
+
+function icon(name: string, size = 16): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+  for (const [tag, attrs] of ICONS[name] ?? []) {
+    const shape = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) shape.setAttribute(k, v);
+    svg.appendChild(shape);
+  }
+  return svg;
+}
+
+// ─── Storage (guarded: storage can throw in private / locked-down modes) ──────
+
+const store = {
+  get(key: string): string | null {
+    try { return localStorage.getItem(key); } catch { return null; }
+  },
+  set(key: string, value: string): void {
+    try { localStorage.setItem(key, value); } catch { /* ignore */ }
+  },
+  remove(key: string): void {
+    try { localStorage.removeItem(key); } catch { /* ignore */ }
+  },
+};
+
+const API_KEY_STORAGE = "repolens_api_key";
+const THEME_STORAGE = "repolens_theme";
+
+// ─── Theme ────────────────────────────────────────────────────────────────────
+// Applied immediately (the script is loaded in <head>) to avoid a flash.
+
+type Theme = "light" | "dark";
+
+function storedTheme(): Theme | null {
+  const v = store.get(THEME_STORAGE);
+  return v === "light" || v === "dark" ? v : null;
+}
+
+function effectiveTheme(): Theme {
+  return storedTheme() ?? (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+}
+
+function applyTheme(): void {
+  const t = storedTheme();
+  if (t) document.documentElement.dataset.theme = t;
+  else delete document.documentElement.dataset.theme;
+}
+
+function renderThemeButton(): void {
+  const btn = document.getElementById("theme-btn");
+  if (!btn) return;
+  const next: Theme = effectiveTheme() === "dark" ? "light" : "dark";
+  btn.setAttribute("aria-label", `Switch to ${next} theme`);
+  btn.title = `Switch to ${next} theme`;
+  btn.replaceChildren(icon(next === "light" ? "sun" : "moon", 16));
+}
+
+applyTheme();
 
 // ─── State ────────────────────────────────────────────────────────────────────
 
 let currentIndexId: string | null = null;
-let conversationHistory: ConversationMessage[] = [];
+let currentRepoLabel = "";
 let isVerifying = false;
+let claimCounter = 0;
+let lastFocusBeforeDrawer: HTMLElement | null = null;
 
-// ─── DOM Element References ───────────────────────────────────────────────────
-
-function el<T extends HTMLElement>(id: string): T {
-  const e = document.getElementById(id) as T | null;
-  if (!e) throw new Error(`Element #${id} not found`);
-  return e;
-}
-
-function qs<T extends HTMLElement>(selector: string, parent: Element | Document = document): T {
-  const e = parent.querySelector<T>(selector);
-  if (!e) throw new Error(`Selector '${selector}' not found`);
-  return e;
-}
-
-// ─── API Client ───────────────────────────────────────────────────────────────
+// ─── API client ───────────────────────────────────────────────────────────────
 
 async function apiFetch(path: string, options: RequestInit = {}): Promise<Response> {
   const headers = new Headers(options.headers as HeadersInit | undefined);
   if (!headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  const apiKey = localStorage.getItem("repolens_api_key");
+  const apiKey = store.get(API_KEY_STORAGE);
   if (apiKey && !headers.has("X-API-Key")) {
     headers.set("X-API-Key", apiKey);
   }
   return fetch(path, { ...options, headers });
 }
 
-// ─── Toast Notification ──────────────────────────────────────────────────────
+// ─── Feedback: toasts + screen-reader announcements ───────────────────────────
 
 function showToast(message: string, type: "success" | "error" | "info" = "info"): void {
-  const existing = document.getElementById("rl-toast");
-  if (existing) existing.remove();
-
-  const toast = document.createElement("div");
-  toast.id = "rl-toast";
-  toast.className = `rl-toast rl-toast--${type}`;
-  toast.textContent = message;
-  document.body.appendChild(toast);
-  requestAnimationFrame(() => toast.classList.add("rl-toast--visible"));
-  setTimeout(() => {
-    toast.classList.remove("rl-toast--visible");
-    setTimeout(() => toast.remove(), 300);
-  }, 3200);
+  const region = document.getElementById("toasts");
+  if (!region) return;
+  while (region.children.length >= 3) region.firstElementChild?.remove();
+  const toast = h("div", { class: `toast toast--${type}` }, message);
+  region.appendChild(toast);
+  setTimeout(() => toast.remove(), type === "error" ? 6000 : 3500);
 }
 
-// ─── Health Monitor ───────────────────────────────────────────────────────────
+function announce(message: string): void {
+  const node = document.getElementById("announcer");
+  if (!node) return;
+  node.textContent = "";
+  requestAnimationFrame(() => { node.textContent = message; });
+}
+
+// ─── Health ───────────────────────────────────────────────────────────────────
+
+let healthChecked = false;
 
 async function checkHealth(): Promise<void> {
   const dot = document.getElementById("health-dot");
   const label = document.getElementById("health-label");
 
   const setState = (state: "checking" | "ok" | "error") => {
-    if (dot) dot.className = `health-dot health-dot--${state}`;
-    if (label) label.textContent = state === "ok" ? "Connected" : state === "error" ? "Offline" : "Checking…";
+    if (dot) dot.className = `dot dot--${state}`;
+    if (label) label.textContent = state === "ok" ? "connected" : state === "error" ? "offline" : "checking";
   };
 
-  setState("checking");
+  // Only show "checking" the first time, so periodic polls don't flicker or re-announce.
+  if (!healthChecked) setState("checking");
   try {
     const res = await fetch("/health");
     const data: HealthResponse = await res.json();
     setState(data.status === "ok" ? "ok" : "error");
   } catch {
     setState("error");
+  } finally {
+    healthChecked = true;
   }
 }
 
-// ─── Index Manager ────────────────────────────────────────────────────────────
+// ─── Repository list ──────────────────────────────────────────────────────────
+
+function shortRepoName(url: string): string {
+  let name = url || "Unknown";
+  try {
+    const parts = new URL(name).pathname.split("/").filter(Boolean);
+    if (parts.length >= 2) name = `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+  } catch { /* not a URL: keep as is */ }
+  return name;
+}
+
+function plural(n: number, one: string, many: string): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+function setListNote(listEl: HTMLElement, text: string, error = false): void {
+  listEl.replaceChildren(h("li", { class: `repo-note${error ? " repo-note--error" : ""}` }, text));
+}
 
 async function loadIndexes(): Promise<void> {
   const listEl = document.getElementById("indexes-list");
   if (!listEl) return;
 
-  listEl.innerHTML = `<div class="indexes-loading"><span class="mini-spinner"></span> Loading…</div>`;
+  setListNote(listEl, "Loading…");
 
   try {
     const res = await apiFetch("/indexes");
     if (res.status === 401) {
-      listEl.innerHTML = `<div class="indexes-empty">Authentication required.</div>`;
+      setListNote(listEl, "Authentication required. Add an API key in Settings.", true);
       return;
     }
     if (!res.ok) {
-      listEl.innerHTML = `<div class="indexes-empty">Failed to load indexes (${res.status})</div>`;
+      setListNote(listEl, `Failed to load repositories (${res.status}).`, true);
       return;
     }
 
     const data: IndexEntry[] = await res.json();
-
     if (data.length === 0) {
-      listEl.innerHTML = `
-        <div class="indexes-empty">
-          <svg width="32" height="32" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M20 13V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7m16 0v5a2 2 0 01-2 2H6a2 2 0 01-2-2v-5m16 0H4" />
-          </svg>
-          <span>No indexes yet</span>
-        </div>`;
+      setListNote(listEl, "No repositories indexed yet.");
       return;
     }
-
-    listEl.innerHTML = "";
-    data.forEach((idx, i) => {
-      const item = buildIndexItem(idx);
-      item.style.animationDelay = `${i * 40}ms`;
-      listEl.appendChild(item);
-    });
+    listEl.replaceChildren(...data.map(buildRepoRow));
   } catch (err) {
-    const msg = err instanceof Error ? err.message : "Unknown error";
-    listEl.innerHTML = `<div class="indexes-empty">Error: ${safeSanitize(msg)}</div>`;
+    setListNote(listEl, `Error: ${err instanceof Error ? err.message : "Unknown error"}`, true);
   }
 }
 
-function buildIndexItem(idx: IndexEntry): HTMLElement {
+function buildRepoRow(idx: IndexEntry): HTMLElement {
   const chunkCount = idx.vector_count || 0;
   const isEmpty = chunkCount === 0;
-  const isActive = idx.index_id === currentIndexId;
+  const name = shortRepoName(idx.repo_url);
+  const created = idx.created_at
+    ? new Date(idx.created_at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
+    : "N/A";
 
-  let shortName = idx.repo_url || "Unknown";
-  try {
-    const parts = new URL(shortName).pathname.split("/").filter(Boolean);
-    if (parts.length >= 2) shortName = `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
-  } catch { /* ignore */ }
+  const classes = ["repo-row"];
+  if (idx.index_id === currentIndexId) classes.push("repo-row--active");
+  if (isEmpty) classes.push("repo-row--empty");
 
-  const created = idx.created_at ? new Date(idx.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "N/A";
-  const cleanName = safeSanitize(shortName);
-  const cleanUrl = safeSanitize(idx.repo_url || "");
-  const cleanCreated = safeSanitize(created);
+  const select = h("button", { type: "button", class: "repo-select" },
+    h("span", { class: "repo-name", title: idx.repo_url || "" }, name),
+    h("span", { class: "repo-meta" }, `${isEmpty ? "Empty (0 chunks)" : plural(chunkCount, "chunk", "chunks")} · ${created}`),
+  );
+  if (idx.index_id === currentIndexId) select.setAttribute("aria-current", "true");
+  select.addEventListener("click", () => setActiveIndex(idx.index_id, idx.repo_url, chunkCount));
 
-  const item = document.createElement("div");
-  item.className = `index-item ${isActive ? "index-item--active" : ""} ${isEmpty ? "index-item--empty" : ""} fade-in`;
-  item.setAttribute("role", "button");
-  item.setAttribute("tabindex", "0");
-  item.setAttribute("aria-label", `Select index: ${cleanName}`);
+  const del = h("button", { type: "button", class: "icon-btn repo-delete", "aria-label": `Delete ${name}`, title: "Delete" }, icon("trash", 14));
+  del.addEventListener("click", () => openDeleteDialog(idx.index_id, name, del));
 
-  item.innerHTML = `
-    <div class="index-item__icon">
-      <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"/>
-      </svg>
-    </div>
-    <div class="index-item__body">
-      <span class="index-item__name" title="${cleanUrl}">${cleanName}</span>
-      <span class="index-item__meta">
-        ${isEmpty
-          ? `<span class="badge badge--warn">Empty</span>`
-          : `<span class="badge badge--info">${chunkCount} chunks</span>`
-        }
-        <span class="index-item__date">${cleanCreated}</span>
-      </span>
-    </div>
-    <button class="btn-icon btn-delete" title="Delete index" aria-label="Delete index">
-      <svg width="13" height="13" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-        <polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/>
-        <line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/>
-      </svg>
-    </button>
-  `;
+  const row = h("li", { class: classes.join(" "), "data-index-id": idx.index_id }, select, del);
+  return row;
+}
 
-  item.addEventListener("click", (e) => {
-    if ((e.target as Element).closest(".btn-delete")) return;
-    setActiveIndex(idx.index_id, idx.repo_url, chunkCount);
+function refreshActiveRows(): void {
+  document.querySelectorAll<HTMLElement>("#indexes-list .repo-row").forEach(row => {
+    const active = row.dataset.indexId === currentIndexId;
+    row.classList.toggle("repo-row--active", active);
+    const btn = row.querySelector(".repo-select");
+    if (active) btn?.setAttribute("aria-current", "true");
+    else btn?.removeAttribute("aria-current");
   });
+}
 
-  item.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      setActiveIndex(idx.index_id, idx.repo_url, chunkCount);
-    }
-  });
+function renderTopbar(chunkCount: number | null): void {
+  const nameEl = $("current-repo-name");
+  const countEl = $("chunk-count");
+  if (currentIndexId) {
+    nameEl.textContent = currentRepoLabel;
+    nameEl.classList.remove("topbar__name--none");
+  } else {
+    nameEl.textContent = "None selected";
+    nameEl.classList.add("topbar__name--none");
+  }
+  if (currentIndexId && chunkCount !== null) {
+    countEl.textContent = plural(chunkCount, "chunk", "chunks");
+    countEl.hidden = false;
+  } else {
+    countEl.hidden = true;
+  }
+}
 
-  const delBtn = item.querySelector<HTMLButtonElement>(".btn-delete")!;
-  delBtn.addEventListener("click", async (e) => {
-    e.stopPropagation();
-    await deleteIndex(idx.index_id);
-  });
-
-  return item;
+function updateComposer(): void {
+  const input = $<HTMLTextAreaElement>("chat-input");
+  const send = $<HTMLButtonElement>("send-btn");
+  const ready = currentIndexId !== null;
+  input.disabled = !ready;
+  input.placeholder = ready ? "Enter a specific, testable claim about this code" : "Select a repository to verify claims";
+  send.disabled = !ready || isVerifying;
+  updateClearButton();
 }
 
 function setActiveIndex(indexId: string, repoUrl: string, chunkCount: number): void {
   if (chunkCount === 0) {
-    appendMessage("system", "⚠️ This index is empty (0 chunks) and cannot be used for verification. Delete and re-index the repository.");
+    showToast("This index is empty (0 chunks) and can't be used. Delete it and index the repository again.", "error");
     return;
   }
 
   currentIndexId = indexId;
-  conversationHistory = [];
-
-  // Update sidebar active state
-  document.querySelectorAll(".index-item").forEach(el => el.classList.remove("index-item--active"));
-  const items = Array.from(document.querySelectorAll<HTMLElement>(".index-item"));
-  const match = items.find(el => el.querySelector(".index-item__name")?.getAttribute("title") === safeSanitize(repoUrl));
-  if (match) match.classList.add("index-item--active");
-
-  // Update current-index display
-  let displayName = repoUrl;
-  try {
-    const parts = new URL(displayName).pathname.split("/").filter(Boolean);
-    if (parts.length >= 2) displayName = `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
-  } catch { /* ignore */ }
-
-  const infoEl = document.getElementById("current-index-display");
-  if (infoEl) {
-    infoEl.innerHTML = `
-      <span class="current-index__label">Active Index</span>
-      <span class="current-index__name">${safeSanitize(displayName)}</span>
-    `;
-    infoEl.classList.add("current-index--active");
-  }
-
-  // Enable chat input
-  const chatInput = document.getElementById("chat-input") as HTMLInputElement | null;
-  const sendBtn = document.getElementById("send-btn") as HTMLButtonElement | null;
-  if (chatInput) { chatInput.disabled = false; chatInput.placeholder = "Enter a claim to verify…"; }
-  if (sendBtn) sendBtn.disabled = false;
-
-  const safeName: string = safeSanitize(displayName);
-  appendMessage("system", `✓ Index activated — you can now verify claims about **${safeName}**.`);
-  showToast(`Index activated: ${displayName}`, "success");
+  currentRepoLabel = shortRepoName(repoUrl);
+  refreshActiveRows();
+  renderTopbar(chunkCount);
+  updateComposer();
+  closeDrawer(false);
+  announce(`Repository selected: ${currentRepoLabel}, ${plural(chunkCount, "chunk", "chunks")}.`);
+  showToast(`Selected ${currentRepoLabel}`, "info");
 }
 
-async function deleteIndex(indexId: string): Promise<void> {
-  const dialog = document.getElementById("confirm-dialog");
-  if (!dialog) {
-    if (!confirm("Delete this index? This cannot be undone.")) return;
-    await doDelete(indexId);
+// ─── Delete (native <dialog>) ─────────────────────────────────────────────────
+
+let deleteTarget: { id: string; trigger: HTMLElement } | null = null;
+
+function openDeleteDialog(indexId: string, name: string, trigger: HTMLElement): void {
+  const dialog = document.getElementById("confirm-dialog") as HTMLDialogElement | null;
+  if (!dialog || typeof dialog.showModal !== "function") {
+    if (confirm(`Delete ${name}? This cannot be undone.`)) void doDelete(indexId);
     return;
   }
-
-  // Use custom confirm dialog
-  dialog.classList.add("dialog--visible");
-  const confirmBtn = dialog.querySelector<HTMLButtonElement>("#dialog-confirm")!;
-  const cancelBtn = dialog.querySelector<HTMLButtonElement>("#dialog-cancel")!;
-
-  const cleanup = () => dialog.classList.remove("dialog--visible");
-
-  confirmBtn.onclick = async () => {
-    cleanup();
-    await doDelete(indexId);
-  };
-  cancelBtn.onclick = cleanup;
+  deleteTarget = { id: indexId, trigger };
+  $("dialog-title").textContent = `Delete ${name}?`;
+  $("dialog-body").textContent = "The index and all of its data will be permanently removed. This cannot be undone.";
+  dialog.returnValue = "";
+  dialog.showModal();
+  $("dialog-cancel").focus(); // safe default
 }
 
 async function doDelete(indexId: string): Promise<void> {
@@ -278,24 +342,17 @@ async function doDelete(indexId: string): Promise<void> {
     if (res.ok) {
       if (currentIndexId === indexId) {
         currentIndexId = null;
-        conversationHistory = [];
-        const infoEl = document.getElementById("current-index-display");
-        if (infoEl) {
-          infoEl.innerHTML = `<span class="current-index__empty">No active index</span>`;
-          infoEl.classList.remove("current-index--active");
-        }
-        const chatInput = document.getElementById("chat-input") as HTMLInputElement | null;
-        const sendBtn = document.getElementById("send-btn") as HTMLButtonElement | null;
-        if (chatInput) { chatInput.disabled = true; chatInput.placeholder = "Select an index to verify claims…"; }
-        if (sendBtn) sendBtn.disabled = true;
+        currentRepoLabel = "";
+        renderTopbar(null);
+        updateComposer();
       }
       await loadIndexes();
-      showToast("Index deleted", "info");
+      showToast("Repository index deleted", "info");
     } else {
       const err = await res.json();
       showToast("Delete failed: " + (err.detail || "Unknown error"), "error");
     }
-  } catch (err) {
+  } catch {
     showToast("Error deleting index", "error");
   }
 }
@@ -313,11 +370,14 @@ function setIndexingState(processing: boolean, message: string, isError = false)
   if (input) input.disabled = processing;
 
   if (statusEl) {
-    statusEl.className = `index-status ${isError ? "index-status--error" : processing ? "index-status--processing" : "index-status--success"}`;
-    statusEl.style.display = message ? "flex" : "none";
+    statusEl.className = `index-status${isError ? " index-status--error" : processing ? "" : " index-status--done"}`;
+    statusEl.hidden = !message;
   }
-  if (spinner) spinner.style.display = processing ? "block" : "none";
-  if (statusText) statusText.textContent = message;
+  if (spinner) spinner.hidden = !processing;
+  if (statusText) {
+    if (statusText.textContent !== message && message) announce(message);
+    statusText.textContent = message;
+  }
 }
 
 async function pollStatus(indexId: string, repoUrl: string, retries = 0): Promise<void> {
@@ -326,8 +386,8 @@ async function pollStatus(indexId: string, repoUrl: string, retries = 0): Promis
     const res = await apiFetch(`/index-repository/${indexId}`);
 
     if (res.status === 401) {
-      setIndexingState(false, "Authentication required: Missing or invalid API key", true);
-      showToast("Authentication required — check API key in settings", "error");
+      setIndexingState(false, "Authentication required: missing or invalid API key", true);
+      showToast("Authentication required. Check the API key in Settings.", "error");
       return;
     }
 
@@ -356,13 +416,13 @@ async function pollStatus(indexId: string, repoUrl: string, retries = 0): Promis
     const data: IndexJobStatus = await res.json();
 
     if (data.status === "processing") {
-      setIndexingState(true, "Parsing files, building call graphs & generating embeddings…");
+      setIndexingState(true, "Indexing…");
       setTimeout(() => pollStatus(indexId, repoUrl, 0), 2500);
     } else if (data.status === "completed") {
-      setIndexingState(false, "Indexing complete!");
-      showToast("Repository indexing completed!", "success");
+      setIndexingState(false, "Indexing complete.");
+      showToast("Repository indexed", "success");
       await loadIndexes();
-      // Auto-activate the new index after loading
+      // Auto-select the new index once the list is loaded.
       const listRes = await apiFetch("/indexes");
       const allIndexes: IndexEntry[] = listRes.ok ? await listRes.json() : [];
       const entry = allIndexes.find(i => i.index_id === indexId);
@@ -375,12 +435,12 @@ async function pollStatus(indexId: string, repoUrl: string, retries = 0): Promis
       if (retries < MAX_RETRIES) {
         setTimeout(() => pollStatus(indexId, repoUrl, retries + 1), 2500);
       } else {
-        setIndexingState(false, "Received invalid status response from server", true);
+        setIndexingState(false, "Received an invalid status response from the server", true);
       }
     }
   } catch (err) {
     if (retries < MAX_RETRIES) {
-      // Retry transient network connection errors up to 5 times
+      // Retry transient network errors.
       setTimeout(() => pollStatus(indexId, repoUrl, retries + 1), 3000);
     } else {
       const errMsg = err instanceof Error ? err.message : "Network disconnected";
@@ -390,233 +450,388 @@ async function pollStatus(indexId: string, repoUrl: string, retries = 0): Promis
   }
 }
 
-// ─── Message Helpers ──────────────────────────────────────────────────────────
-
-function createMessageEl(role: "user" | "assistant" | "system"): HTMLElement {
-  const div = document.createElement("div");
-  div.className = `message message--${role} fade-in`;
-  div.innerHTML = `<div class="message__content"></div>`;
-  return div;
-}
-
-function appendMessage(role: "user" | "assistant" | "system", text: string): HTMLElement {
-  const chatHistory = document.getElementById("chat-history")!;
-  const el = createMessageEl(role);
-  const content = el.querySelector<HTMLElement>(".message__content")!;
-
-  if (role === "user") {
-    content.textContent = text;
-  } else if (role === "system") {
-    content.innerHTML = safeParseMarkdown(text);
-  } else {
-    content.innerHTML = safeParseMarkdown(text);
+async function startIndexing(): Promise<void> {
+  const repoInput = $<HTMLInputElement>("repo-url");
+  const url = repoInput.value.trim();
+  if (!url) {
+    showToast("Enter a GitHub repository URL", "error");
+    repoInput.focus();
+    return;
   }
 
-  chatHistory.appendChild(el);
-  scrollToBottom();
-  return el;
-}
-
-function scrollToBottom(): void {
-  const h = document.getElementById("chat-history");
-  if (h) h.scrollTop = h.scrollHeight;
-}
-
-// ─── Verification Renderer ────────────────────────────────────────────────────
-
-function renderOnboardingGuide(container: HTMLElement): void {
-  container.innerHTML = `
-    <div class="guide-card">
-      <div class="guide-card__header">
-        <div class="guide-card__icon">
-          <svg width="20" height="20" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z"/>
-          </svg>
-        </div>
-        <h3 class="guide-card__title">RepoLens — Evidence Verification</h3>
-      </div>
-      <p class="guide-card__desc">
-        RepoLens is <strong>not a chatbot</strong>. It's an engineering verification platform that evaluates 
-        specific technical claims against your codebase using real evidence — exact file paths, line numbers, and code snippets.
-      </p>
-      <div class="guide-examples">
-        <div class="guide-examples__section guide-examples__section--good">
-          <p class="guide-examples__label">✅ Valid claims to verify</p>
-          <ul>
-            <li>The rate limiter uses an in-memory store to track request counts</li>
-            <li>JWT tokens are validated on every authenticated route</li>
-            <li>Database queries are protected against SQL injection</li>
-            <li>The embedding service batches API calls to avoid rate limits</li>
-          </ul>
-        </div>
-        <div class="guide-examples__section guide-examples__section--bad">
-          <p class="guide-examples__label">❌ Not supported</p>
-          <ul>
-            <li>Explaining code ("What does this function do?")</li>
-            <li>Summarising the codebase</li>
-            <li>Open-ended questions ("How does X work?")</li>
-          </ul>
-        </div>
-      </div>
-      <p class="guide-card__tip">
-        <strong>Tip:</strong> Frame your input as a specific, testable statement — not a question.
-      </p>
-    </div>
-  `;
-}
-
-function renderEvidenceCard(item: EvidenceItem, type: "supporting" | "contradicting"): string {
-  const cleanPath = safeSanitize(item.file_path);
-  const cleanRange = safeSanitize(item.line_range);
-  const cleanSymbol = safeSanitize(item.symbol_name);
-  const cleanRelevance = safeSanitize(item.relevance);
-  const cleanSnippet = safeSanitize(item.snippet);
-
-  return `
-    <div class="evidence-card evidence-card--${type}">
-      <div class="evidence-card__meta">
-        <div class="evidence-card__location">
-          <svg width="12" height="12" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4"/>
-          </svg>
-          <code class="evidence-card__path">${cleanPath}</code>
-          <span class="evidence-card__range">${cleanRange}</span>
-        </div>
-        <span class="evidence-card__symbol">${cleanSymbol}</span>
-      </div>
-      <p class="evidence-card__relevance">${cleanRelevance}</p>
-      <pre class="evidence-card__snippet"><code class="language-python">${cleanSnippet}</code></pre>
-    </div>
-  `;
-}
-
-function renderVerificationReport(report: VerificationReport, container: HTMLElement): void {
-  const statusConfig: Record<string, { cls: string; label: string; icon: string }> = {
-    "Likely True":  { cls: "verdict--true",    label: "Likely True",  icon: "✓" },
-    "Likely False": { cls: "verdict--false",   label: "Likely False", icon: "✗" },
-    "Uncertain":    { cls: "verdict--uncertain", label: "Uncertain",   icon: "~" },
-  };
-  const cfg = statusConfig[report.verification_status] ?? statusConfig["Uncertain"];
-  const score = Math.round(Math.max(0, Math.min(100, report.confidence_score)));
-
-  let html = `
-    <div class="report">
-      <div class="report__header">
-        <div class="report__verdict ${cfg.cls}">
-          <span class="report__verdict-icon">${cfg.icon}</span>
-          <span class="report__verdict-label">${safeSanitize(cfg.label)}</span>
-        </div>
-        <div class="report__score">
-          <span class="report__score-value">${score}%</span>
-          <span class="report__score-label">confidence</span>
-        </div>
-      </div>
-
-      <div class="report__confidence-bar">
-        <div class="report__confidence-fill ${cfg.cls}" style="width: ${score}%"></div>
-      </div>
-  `;
-
-  if (report.atomic_hypotheses?.length > 0) {
-    html += `<div class="report__section">
-      <h4 class="report__section-title">Atomic Hypotheses</h4>
-      <div class="hypotheses">`;
-    report.atomic_hypotheses.forEach(h => {
-      const ok = h.status === "VERIFIED";
-      html += `<div class="hypothesis hypothesis--${ok ? "verified" : "unverified"}">
-        <span class="hypothesis__icon">${ok ? "✓" : "?"}</span>
-        <span class="hypothesis__text">${safeSanitize(h.statement)}</span>
-      </div>`;
+  setIndexingState(true, "Starting…");
+  try {
+    const res = await apiFetch("/index-repository", {
+      method: "POST",
+      body: JSON.stringify({ repo_url: url }),
     });
-    html += `</div></div>`;
-  }
-
-  if (report.supporting_evidence?.length > 0) {
-    html += `<div class="report__section">
-      <h4 class="report__section-title report__section-title--success">
-        <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-        Supporting Evidence (${report.supporting_evidence.length})
-      </h4>
-      ${report.supporting_evidence.map(e => renderEvidenceCard(e, "supporting")).join("")}
-    </div>`;
-  }
-
-  if (report.contradicting_evidence?.length > 0) {
-    html += `<div class="report__section">
-      <h4 class="report__section-title report__section-title--danger">
-        <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-        Contradicting Evidence (${report.contradicting_evidence.length})
-      </h4>
-      ${report.contradicting_evidence.map(e => renderEvidenceCard(e, "contradicting")).join("")}
-    </div>`;
-  }
-
-  if (report.potential_risks?.length > 0) {
-    html += `<div class="report__section">
-      <h4 class="report__section-title report__section-title--warn">
-        <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
-        Potential Risks
-      </h4>
-      <ul class="report__list report__list--warn">
-        ${report.potential_risks.map(r => `<li>${safeSanitize(r)}</li>`).join("")}
-      </ul>
-    </div>`;
-  }
-
-  if (report.missing_information?.length > 0) {
-    html += `<div class="report__section">
-      <h4 class="report__section-title report__section-title--muted">Missing Information</h4>
-      <ul class="report__list">
-        ${report.missing_information.map(m => `<li>${safeSanitize(m)}</li>`).join("")}
-      </ul>
-    </div>`;
-  }
-
-  if (report.recommended_tests?.length > 0) {
-    html += `<div class="report__section">
-      <h4 class="report__section-title report__section-title--primary">
-        <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"/></svg>
-        Recommended Tests
-      </h4>
-      <ul class="report__list">
-        ${report.recommended_tests.map(t => `<li><strong>${safeSanitize(t.test_type)}:</strong> ${safeSanitize(t.description)}</li>`).join("")}
-      </ul>
-    </div>`;
-  }
-
-  html += `</div>`;
-  container.innerHTML = html;
-  if (typeof hljs !== "undefined" && hljs) {
-    container.querySelectorAll<HTMLElement>("pre code").forEach(block => {
-      try { hljs.highlightElement(block); } catch { /* ignore syntax highlight errors */ }
-    });
+    const data: IndexStartResponse = await res.json();
+    if (!res.ok) {
+      // FastAPI 422: detail is an array of {loc, msg, type}; slowapi 429 uses `error`.
+      const rawDetail = (data as unknown as { detail?: unknown; error?: string }).detail
+        || (data as unknown as { error?: string }).error;
+      const msg = Array.isArray(rawDetail)
+        ? (rawDetail as { msg: string }[]).map(d => d.msg).join(" | ")
+        : (rawDetail as string | undefined) || "Failed to start indexing";
+      throw new Error(msg);
+    }
+    void pollStatus(data.index_id, url);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Unknown error";
+    setIndexingState(false, msg, true);
+    showToast(msg, "error");
   }
 }
 
-// ─── Chat / Verification ─────────────────────────────────────────────────────
+// ─── Claim entries ────────────────────────────────────────────────────────────
+
+const EXAMPLE_CLAIMS = [
+  "The auth middleware validates API keys on every protected route",
+  "Database queries use parameterised statements to prevent SQL injection",
+  "The rate limiter tracks requests per IP using an in-memory store",
+  "All secrets are loaded from environment variables, not hardcoded",
+];
+
+function claimsEl(): HTMLElement { return $("claims"); }
+
+function updateEmptyState(): void {
+  $("empty-state").hidden = claimsEl().children.length > 0;
+  updateClearButton();
+}
+
+function updateClearButton(): void {
+  const clear = document.getElementById("clear-btn") as HTMLButtonElement | null;
+  if (clear) clear.disabled = claimsEl().children.length === 0 || isVerifying;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+interface ClaimEntry { li: HTMLElement; head: HTMLElement; body: HTMLElement; }
+
+function createClaimEntry(claim: string): ClaimEntry {
+  claimCounter += 1;
+  const time = new Date().toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  const head = h("div", { class: "claim__head" },
+    h("span", { class: "claim__num", "aria-hidden": "true" }, pad2(claimCounter)),
+    h("h2", { class: "claim__text" }, claim),
+    h("p", { class: "claim__meta" }, `${currentRepoLabel} · ${time}`),
+  );
+  const body = h("div", { class: "claim__body" });
+  const li = h("li", { class: "claim" }, head, body);
+  claimsEl().appendChild(li);
+  updateEmptyState();
+  li.scrollIntoView({ block: "start" });
+  return { li, head, body };
+}
+
+function setPending(body: HTMLElement): () => void {
+  const elapsed = h("span", { class: "elapsed", "aria-hidden": "true" }, "0s");
+  body.replaceChildren(h("div", { class: "claim__pending" },
+    h("span", { class: "spinner", "aria-hidden": "true" }),
+    h("span", {}, "Verifying claim…"),
+    elapsed,
+  ));
+  const started = Date.now();
+  const timer = window.setInterval(() => {
+    elapsed.textContent = `${Math.floor((Date.now() - started) / 1000)}s`;
+  }, 1000);
+  return () => window.clearInterval(timer);
+}
+
+function listBlock(items: string[]): HTMLElement {
+  return h("ul", { class: "plain-list" }, ...items.map(t => h("li", {}, t)));
+}
+
+function guideColumn(title: string, items: string[]): HTMLElement {
+  return h("div", { class: "guide__col" }, h("p", { class: "label" }, title), listBlock(items));
+}
+
+function renderInvalidClaim(body: HTMLElement): void {
+  body.replaceChildren(h("div", { class: "notice notice--invalid", role: "alert" },
+    h("span", { class: "notice__icon" }, icon("alert", 18)),
+    h("div", { class: "notice__body" },
+      h("p", { class: "notice__title" }, "This is not a verifiable claim"),
+      h("p", { class: "notice__text" }, "RepoLens checks specific, testable statements about code. It does not explain code or answer open questions. Write the claim as a statement, not a question."),
+      h("div", { class: "guide" },
+        guideColumn("Verifiable", [
+          "The rate limiter uses an in-memory store to track request counts",
+          "JWT tokens are validated on every authenticated route",
+          "Database queries are protected against SQL injection",
+        ]),
+        guideColumn("Not supported", [
+          "Explaining code (“What does this function do?”)",
+          "Summarising the codebase",
+          "Open-ended questions (“How does X work?”)",
+        ]),
+      ),
+    ),
+  ));
+}
+
+function renderErrorNotice(body: HTMLElement, title: string, message: string): void {
+  body.replaceChildren(h("div", { class: "notice notice--error", role: "alert" },
+    h("span", { class: "notice__icon" }, icon("alert", 18)),
+    h("div", { class: "notice__body" },
+      h("p", { class: "notice__title" }, title),
+      h("p", { class: "notice__text" }, message),
+    ),
+  ));
+}
+
+// ─── Report rendering ─────────────────────────────────────────────────────────
+
+const VERDICTS: Record<string, { cls: string; label: string; icon: string }> = {
+  "Likely True":  { cls: "verdict--true",      label: "Likely True",  icon: "circle-check" },
+  "Likely False": { cls: "verdict--false",     label: "Likely False", icon: "circle-x" },
+  "Uncertain":    { cls: "verdict--uncertain", label: "Uncertain",    icon: "circle-help" },
+};
+
+function verdictFor(report: VerificationReport): { cls: string; label: string; icon: string } {
+  return VERDICTS[report.verification_status] ?? VERDICTS["Uncertain"];
+}
+
+function confidenceOf(report: VerificationReport): number {
+  const n = Number(report.confidence_score);
+  return Number.isFinite(n) ? Math.round(Math.max(0, Math.min(100, n))) : 0;
+}
+
+function reportSection(title: string, count: number | null, kind = "", iconName = ""): { root: HTMLElement; content: HTMLElement } {
+  const titleEl = h("h3", { class: `section__title${kind ? ` section__title--${kind}` : ""}` },
+    iconName ? icon(iconName, 14) : null,
+    h("span", {}, title),
+    count !== null ? h("span", { class: "section__count" }, `(${count})`) : null,
+  );
+  const content = h("div", { class: "section__content" });
+  return { root: h("section", { class: "section" }, titleEl, content), content };
+}
+
+const LANG_BY_EXT: Record<string, string> = {
+  py: "python", js: "javascript", mjs: "javascript", cjs: "javascript", jsx: "javascript",
+  ts: "typescript", tsx: "typescript", json: "json", yml: "yaml", yaml: "yaml",
+  sh: "bash", bash: "bash", go: "go", rs: "rust", java: "java", rb: "ruby",
+  c: "c", h: "c", cpp: "cpp", cc: "cpp", hpp: "cpp", cs: "csharp", php: "php",
+  kt: "kotlin", swift: "swift", sql: "sql", html: "xml", xml: "xml", css: "css",
+  md: "markdown", toml: "ini", ini: "ini",
+};
+
+function langFromPath(path: string): string {
+  const m = /\.([A-Za-z0-9]+)$/.exec(path);
+  return m ? (LANG_BY_EXT[m[1].toLowerCase()] ?? "") : "";
+}
+
+function startLine(range: string): number | null {
+  const m = /\d+/.exec(range || "");
+  return m ? parseInt(m[0], 10) : null;
+}
+
+function buildCode(snippet: string, path: string, range: string): HTMLElement {
+  const text = (snippet || "").replace(/\r\n?/g, "\n").replace(/\n$/, "");
+  const lines = text.split("\n");
+  const first = startLine(range);
+  const lang = langFromPath(path);
+
+  const code = h("code", {}, text);
+  const pre = h("pre", { class: "code__pre" }, code);
+
+  if (lang && typeof hljs !== "undefined" && hljs && hljs.getLanguage(lang)) {
+    code.className = `language-${lang}`;
+    try { hljs.highlightElement(code); } catch { /* fall back to plain text */ }
+  }
+
+  const wrap = h("div", {
+    class: `code${first === null ? " code--plain" : ""}`,
+    tabindex: "0",
+    role: "region",
+    "aria-label": `Code from ${path}`,
+  });
+  if (first !== null) {
+    wrap.append(h("pre", { class: "code__gutter", "aria-hidden": "true" }, lines.map((_, i) => String(first + i)).join("\n")));
+  }
+  wrap.append(pre);
+  return wrap;
+}
+
+function buildEvidence(item: EvidenceItem, open: boolean): HTMLElement {
+  const summary = h("summary", {},
+    h("span", { class: "evidence__chev" }, icon("chevron", 14)),
+    h("span", { class: "evidence__path", title: item.file_path }, item.file_path),
+    item.line_range ? h("span", { class: "evidence__range" }, item.line_range) : null,
+    item.symbol_name ? h("span", { class: "evidence__symbol", title: item.symbol_name }, item.symbol_name) : null,
+  );
+  const details = h("details", { class: "evidence" }, summary,
+    item.relevance ? h("p", { class: "evidence__why" }, item.relevance) : null,
+    buildCode(item.snippet, item.file_path, item.line_range),
+  );
+  if (open) details.open = true;
+  return details;
+}
+
+function sentenceCase(s: string): string {
+  const t = s.replace(/[_-]+/g, " ").trim().toLowerCase();
+  return t ? t.charAt(0).toUpperCase() + t.slice(1) : "Unverified";
+}
+
+function renderReport(report: VerificationReport, entry: ClaimEntry, repoLabel: string): void {
+  const v = verdictFor(report);
+  const score = confidenceOf(report);
+  const filled = Math.round(score / 10);
+
+  const meter = h("div", {
+    class: "meter", role: "meter", "aria-label": "Confidence",
+    "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(score),
+    "aria-valuetext": `${score} percent`,
+  });
+  for (let i = 0; i < 10; i++) meter.append(h("span", { class: `meter__seg${i < filled ? " meter__seg--on" : ""}` }));
+
+  const verdict = h("div", { class: `verdict ${v.cls}` },
+    h("div", { class: "verdict__word" }, icon(v.icon, 20), h("span", {}, v.label)),
+    h("div", { class: "verdict__score" }, `${score}%`, h("small", {}, "confidence")),
+    meter,
+  );
+
+  const parts: HTMLElement[] = [verdict];
+
+  const hyps = report.atomic_hypotheses ?? [];
+  if (hyps.length > 0) {
+    const s = reportSection("Checked hypotheses", hyps.length);
+    s.content.append(h("ul", { class: "hyps" }, ...hyps.map(hy => {
+      const ok = hy.status === "VERIFIED";
+      return h("li", {},
+        h("span", { class: "hyp__id" }, hy.hypothesis_id || ""),
+        h("span", { class: "hyp__text" }, hy.statement),
+        h("span", { class: `hyp__status hyp__status--${ok ? "ok" : "no"}` },
+          icon(ok ? "check" : "circle-help", 13), ok ? "Verified" : sentenceCase(hy.status || "")),
+      );
+    })));
+    parts.push(s.root);
+  }
+
+  const supporting = report.supporting_evidence ?? [];
+  if (supporting.length > 0) {
+    const s = reportSection("Supporting evidence", supporting.length, "true", "check");
+    supporting.forEach((e, i) => s.content.append(buildEvidence(e, i === 0)));
+    parts.push(s.root);
+  }
+
+  const contradicting = report.contradicting_evidence ?? [];
+  if (contradicting.length > 0) {
+    const s = reportSection("Contradicting evidence", contradicting.length, "false", "x");
+    contradicting.forEach((e, i) => s.content.append(buildEvidence(e, i === 0)));
+    parts.push(s.root);
+  }
+
+  const risks = report.potential_risks ?? [];
+  if (risks.length > 0) {
+    const s = reportSection("Risks", risks.length);
+    s.content.append(listBlock(risks));
+    parts.push(s.root);
+  }
+
+  const unknowns = report.missing_information ?? [];
+  if (unknowns.length > 0) {
+    const s = reportSection("Unknowns", unknowns.length);
+    s.content.append(listBlock(unknowns));
+    parts.push(s.root);
+  }
+
+  const tests = report.recommended_tests ?? [];
+  if (tests.length > 0) {
+    const s = reportSection("Recommended tests", tests.length);
+    s.content.append(h("ul", { class: "plain-list" }, ...tests.map(t =>
+      h("li", {}, h("span", { class: "test-type" }, t.test_type), t.description))));
+    parts.push(s.root);
+  }
+
+  // Copy as Markdown, placed in the entry header.
+  const label = h("span", {}, "Copy as Markdown");
+  const copyBtn = h("button", { type: "button", class: "btn claim__copy" }, icon("copy", 14), label);
+  copyBtn.addEventListener("click", async () => {
+    const ok = await copyText(reportToMarkdown(report, entry.li.querySelector(".claim__num")?.textContent ?? "", repoLabel));
+    label.textContent = ok ? "Copied" : "Copy failed";
+    showToast(ok ? "Report copied as Markdown" : "Could not copy to the clipboard", ok ? "success" : "error");
+    window.setTimeout(() => { label.textContent = "Copy as Markdown"; }, 2000);
+  });
+  entry.head.append(copyBtn);
+
+  entry.body.replaceChildren(...parts);
+  announce(`Verdict: ${v.label}, ${score} percent confidence.`);
+}
+
+// ─── Markdown export ──────────────────────────────────────────────────────────
+
+function fence(code: string, lang: string): string {
+  let n = 3;
+  const runs = code.match(/`{3,}/g);
+  if (runs) n = Math.max(3, ...runs.map(r => r.length + 1));
+  const f = "`".repeat(n);
+  return `${f}${lang}\n${code}\n${f}`;
+}
+
+function evidenceMarkdown(items: EvidenceItem[]): string {
+  return items.map((e, i) => {
+    const loc = [`\`${e.file_path}\``, e.line_range ? `lines ${e.line_range}` : "", e.symbol_name ? `\`${e.symbol_name}\`` : ""]
+      .filter(Boolean).join(" · ");
+    const code = (e.snippet || "").replace(/\r\n?/g, "\n").replace(/\n$/, "");
+    return `${i + 1}. ${loc}\n${e.relevance ? `   ${e.relevance.replace(/\n+/g, " ")}\n` : ""}\n${fence(code, langFromPath(e.file_path))}`;
+  }).join("\n\n");
+}
+
+function reportToMarkdown(report: VerificationReport, num: string, repoLabel: string): string {
+  const v = verdictFor(report);
+  const out: string[] = [];
+  out.push(`## Claim ${num ? num + ": " : ""}${report.claim.replace(/\s+/g, " ").trim()}`);
+  out.push(`- **Verdict:** ${v.label}\n- **Confidence:** ${confidenceOf(report)}%${repoLabel ? `\n- **Repository:** ${repoLabel}` : ""}`);
+
+  const hyps = report.atomic_hypotheses ?? [];
+  if (hyps.length) {
+    out.push(`### Checked hypotheses\n` + hyps.map(x =>
+      `- [${x.status === "VERIFIED" ? "x" : " "}] ${x.hypothesis_id ? x.hypothesis_id + ": " : ""}${x.statement} (${x.status === "VERIFIED" ? "Verified" : sentenceCase(x.status || "")})`).join("\n"));
+  }
+  const sup = report.supporting_evidence ?? [];
+  if (sup.length) out.push(`### Supporting evidence\n${evidenceMarkdown(sup)}`);
+  const con = report.contradicting_evidence ?? [];
+  if (con.length) out.push(`### Contradicting evidence\n${evidenceMarkdown(con)}`);
+  const risks = report.potential_risks ?? [];
+  if (risks.length) out.push(`### Risks\n` + risks.map(r => `- ${r}`).join("\n"));
+  const unknowns = report.missing_information ?? [];
+  if (unknowns.length) out.push(`### Unknowns\n` + unknowns.map(r => `- ${r}`).join("\n"));
+  const tests = report.recommended_tests ?? [];
+  if (tests.length) out.push(`### Recommended tests\n` + tests.map(t => `- **${t.test_type}:** ${t.description}`).join("\n"));
+  return out.join("\n\n") + "\n";
+}
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch { /* fall through to the legacy path */ }
+  const ta = h("textarea", { "aria-hidden": "true", tabindex: "-1" });
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch { ok = false; }
+  ta.remove();
+  return ok;
+}
+
+// ─── Verification flow ────────────────────────────────────────────────────────
 
 async function handleVerification(claim: string): Promise<void> {
   if (!currentIndexId || isVerifying) return;
   isVerifying = true;
+  updateComposer();
 
-  const chatInput = document.getElementById("chat-input") as HTMLInputElement;
-  const sendBtn = document.getElementById("send-btn") as HTMLButtonElement;
-  chatInput.disabled = true;
-  sendBtn.disabled = true;
-
-  // User bubble
-  appendMessage("user", claim);
-
-  // Assistant loading bubble
-  const responseEl = createMessageEl("assistant");
-  const contentEl = responseEl.querySelector<HTMLElement>(".message__content")!;
-  document.getElementById("chat-history")!.appendChild(responseEl);
-  contentEl.innerHTML = `
-    <div class="verifying-state">
-      <span class="mini-spinner"></span>
-      <span>Extracting claims, building call graphs, collecting evidence…</span>
-    </div>`;
-  scrollToBottom();
+  const repoLabel = currentRepoLabel;
+  const entry = createClaimEntry(claim);
+  const stopTimer = setPending(entry.body);
+  announce("Verifying claim.");
 
   try {
     const res = await apiFetch("/verify", {
@@ -630,10 +845,11 @@ async function handleVerification(claim: string): Promise<void> {
       const detail = data.detail;
       const isClaimError = Array.isArray(detail) && detail.some((d: { loc?: string[] }) => d.loc?.includes("claim"));
       if (isClaimError) {
-        renderOnboardingGuide(contentEl);
+        renderInvalidClaim(entry.body);
+        announce("This is not a verifiable claim.");
       } else {
         const msg = Array.isArray(detail) ? detail.map((d: { msg: string }) => d.msg).join(" | ") : String(detail);
-        contentEl.innerHTML = `<p class="error-text">Validation Error: ${safeSanitize(msg)}</p>`;
+        renderErrorNotice(entry.body, "Validation error", msg);
       }
       return;
     }
@@ -642,186 +858,201 @@ async function handleVerification(claim: string): Promise<void> {
       throw new Error(data.detail || "Verification failed");
     }
 
-    renderVerificationReport(data as VerificationReport, contentEl);
+    renderReport(data as VerificationReport, entry, repoLabel);
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Unknown error";
-    contentEl.innerHTML = `<p class="error-text">Verification Error: ${safeSanitize(msg)}</p>`;
+    renderErrorNotice(entry.body, "Verification failed", msg);
     showToast("Verification failed", "error");
   } finally {
+    stopTimer();
     isVerifying = false;
-    chatInput.disabled = false;
-    sendBtn.disabled = false;
-    chatInput.focus();
-    scrollToBottom();
+    updateComposer();
+    const active = document.activeElement;
+    if (!active || active === document.body) $("chat-input").focus();
   }
 }
 
-// ─── Welcome Message ──────────────────────────────────────────────────────────
+// ─── Composer ─────────────────────────────────────────────────────────────────
 
-function showWelcomeMessage(): void {
-  const chatHistory = document.getElementById("chat-history")!;
-  const el = createMessageEl("assistant");
-  const content = el.querySelector<HTMLElement>(".message__content")!;
-  chatHistory.appendChild(el);
-  content.innerHTML = `
-    <div class="welcome-card">
-      <div class="welcome-card__brand">
-        <div class="welcome-card__logo">
-          <svg width="22" height="22" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/>
-          </svg>
-        </div>
-        <h2 class="welcome-card__title">RepoLens</h2>
-      </div>
-      <p class="welcome-card__tagline"><em>"Don't explain code. Verify claims about code."</em></p>
-      <p class="welcome-card__desc">
-        An evidence-based verification platform. Index a repository on the left, then submit a 
-        specific, testable technical claim to receive a structured verdict with cited code evidence.
-      </p>
-      <div class="welcome-steps">
-        <div class="welcome-step">
-          <span class="welcome-step__num">1</span>
-          <span class="welcome-step__text">Paste a GitHub URL and click <strong>Index</strong></span>
-        </div>
-        <div class="welcome-step">
-          <span class="welcome-step__num">2</span>
-          <span class="welcome-step__text">Wait for indexing — chunks appear in the sidebar</span>
-        </div>
-        <div class="welcome-step">
-          <span class="welcome-step__num">3</span>
-          <span class="welcome-step__text">Submit a claim to verify and receive a verdict with citations</span>
-        </div>
-      </div>
-      <div class="welcome-examples">
-        <p class="welcome-examples__label">Example claims</p>
-        <div class="example-chips">
-          <button class="chip" data-claim="The auth middleware validates API keys on every protected route">Auth middleware validates API keys</button>
-          <button class="chip" data-claim="Database queries use parameterised statements to prevent SQL injection">SQL injection prevention</button>
-          <button class="chip" data-claim="The rate limiter tracks requests per IP using an in-memory store">Rate limiter tracks per-IP</button>
-          <button class="chip" data-claim="All secrets are loaded from environment variables, not hardcoded">Secrets in env vars</button>
-        </div>
-      </div>
-    </div>
-  `;
+function autosize(): void {
+  const ta = $<HTMLTextAreaElement>("chat-input");
+  ta.style.height = "auto";
+  ta.style.height = `${ta.scrollHeight + (ta.offsetHeight - ta.clientHeight)}px`;
+}
 
-  // Chip click → populate input
-  content.querySelectorAll<HTMLButtonElement>(".chip").forEach(chip => {
-    chip.addEventListener("click", () => {
-      const input = document.getElementById("chat-input") as HTMLInputElement | null;
-      if (input && !input.disabled) {
-        input.value = chip.dataset.claim ?? "";
-        input.focus();
-      } else {
-        showToast("Select an index first to verify claims", "info");
-      }
-    });
+function setupComposer(): void {
+  const form = $<HTMLFormElement>("chat-form");
+  const input = $<HTMLTextAreaElement>("chat-input");
+
+  input.addEventListener("input", autosize);
+  input.addEventListener("keydown", (e: KeyboardEvent) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      form.requestSubmit();
+    }
   });
 
-  scrollToBottom();
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const claim = input.value.trim();
+    if (!claim || !currentIndexId) return;
+    if (isVerifying) {
+      showToast("Wait for the current verification to finish.", "info");
+      return;
+    }
+    input.value = "";
+    autosize();
+    void handleVerification(claim);
+  });
+
+  const examples = $("examples");
+  EXAMPLE_CLAIMS.forEach(text => {
+    const btn = h("button", { type: "button", class: "example-btn" }, text);
+    btn.addEventListener("click", () => {
+      if (input.disabled) {
+        showToast("Select a repository first.", "info");
+        return;
+      }
+      input.value = text;
+      autosize();
+      input.focus();
+    });
+    examples.appendChild(h("li", {}, btn));
+  });
 }
 
-// ─── Keyboard Shortcuts ───────────────────────────────────────────────────────
+// ─── Drawer (small screens) ───────────────────────────────────────────────────
 
-document.addEventListener("keydown", (e: KeyboardEvent) => {
-  if ((e.ctrlKey || e.metaKey) && e.key === "k") {
-    e.preventDefault();
-    const chatInput = document.getElementById("chat-input") as HTMLInputElement | null;
-    if (chatInput && !chatInput.disabled) chatInput.focus();
-    else showToast("Select an index to start verifying", "info");
-  }
-  if (e.key === "Escape") {
-    const chatInput = document.getElementById("chat-input") as HTMLInputElement | null;
-    if (chatInput === document.activeElement) chatInput?.blur();
-  }
-});
+const narrow = window.matchMedia("(max-width: 820px)");
+
+function isDrawerOpen(): boolean {
+  return document.getElementById("sidebar")?.classList.contains("is-open") ?? false;
+}
+
+function openDrawer(): void {
+  const sidebar = $("sidebar");
+  lastFocusBeforeDrawer = document.activeElement as HTMLElement | null;
+  sidebar.classList.add("is-open");
+  const scrim = $("scrim");
+  scrim.hidden = false;
+  scrim.classList.add("is-open");
+  $("menu-btn").setAttribute("aria-expanded", "true");
+  document.querySelector(".workspace")?.setAttribute("inert", "");
+  $("sidebar-close").focus();
+}
+
+function closeDrawer(restoreFocus = true): void {
+  if (!isDrawerOpen()) return;
+  $("sidebar").classList.remove("is-open");
+  const scrim = $("scrim");
+  scrim.classList.remove("is-open");
+  scrim.hidden = true;
+  $("menu-btn").setAttribute("aria-expanded", "false");
+  document.querySelector(".workspace")?.removeAttribute("inert");
+  if (restoreFocus) (lastFocusBeforeDrawer ?? $("menu-btn")).focus();
+}
+
+function trapDrawerFocus(e: KeyboardEvent): void {
+  if (e.key !== "Tab" || !isDrawerOpen() || !narrow.matches) return;
+  const focusable = Array.from($("sidebar").querySelectorAll<HTMLElement>(
+    "a[href], button:not(:disabled), input:not(:disabled), summary, [tabindex]:not([tabindex='-1'])",
+  )).filter(n => n.offsetParent !== null);
+  if (focusable.length === 0) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+}
 
 // ─── Init ─────────────────────────────────────────────────────────────────────
 
 document.addEventListener("DOMContentLoaded", () => {
-  // API Key input setup
-  const apiKeyInput = document.getElementById("api-key-input") as HTMLInputElement | null;
-  if (apiKeyInput) {
-    apiKeyInput.value = localStorage.getItem("repolens_api_key") || "";
-    apiKeyInput.addEventListener("change", () => {
-      const val = apiKeyInput.value.trim();
-      if (val) {
-        localStorage.setItem("repolens_api_key", val);
-        showToast("API Key saved", "success");
-      } else {
-        localStorage.removeItem("repolens_api_key");
-        showToast("API Key removed", "info");
-      }
-    });
-  }
+  // Theme
+  renderThemeButton();
+  $("theme-btn").addEventListener("click", () => {
+    const next: Theme = effectiveTheme() === "dark" ? "light" : "dark";
+    store.set(THEME_STORAGE, next);
+    applyTheme();
+    renderThemeButton();
+  });
+  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", renderThemeButton);
 
-  // Index button
-  const indexBtn = document.getElementById("index-btn") as HTMLButtonElement | null;
-  const repoInput = document.getElementById("repo-url") as HTMLInputElement | null;
-  indexBtn?.addEventListener("click", async () => {
-    const url = repoInput?.value.trim() ?? "";
-    if (!url) { showToast("Enter a GitHub repository URL", "error"); return; }
-
-    setIndexingState(true, "Connecting to repository…");
-    try {
-      const res = await apiFetch("/index-repository", {
-        method: "POST",
-        body: JSON.stringify({ repo_url: url }),
-      });
-      const data: IndexStartResponse = await res.json();
-      if (!res.ok) {
-        // FastAPI 422: detail is an array of {loc, msg, type} objects
-        // Slowapi 429: uses key 'error' not 'detail'
-        const rawDetail = (data as unknown as { detail?: unknown; error?: string }).detail
-          || (data as unknown as { error?: string }).error;
-        const msg = Array.isArray(rawDetail)
-          ? (rawDetail as { msg: string }[]).map(d => d.msg).join(" | ")
-          : (rawDetail as string | undefined) || "Failed to start indexing";
-        throw new Error(msg);
-      }
-      pollStatus(data.index_id, url);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Unknown error";
-      setIndexingState(false, msg, true);
-      showToast(msg, "error");
+  // API key
+  const apiKeyInput = $<HTMLInputElement>("api-key-input");
+  apiKeyInput.value = store.get(API_KEY_STORAGE) || "";
+  apiKeyInput.addEventListener("change", () => {
+    const val = apiKeyInput.value.trim();
+    if (val) {
+      store.set(API_KEY_STORAGE, val);
+      showToast("API key saved", "success");
+    } else {
+      store.remove(API_KEY_STORAGE);
+      showToast("API key removed", "info");
     }
   });
 
-  repoInput?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") indexBtn?.click();
-  });
-
-  // Chat form
-  const chatForm = document.getElementById("chat-form") as HTMLFormElement | null;
-  chatForm?.addEventListener("submit", (e) => {
+  // Add repository
+  $<HTMLFormElement>("add-form").addEventListener("submit", (e) => {
     e.preventDefault();
-    const chatInput = document.getElementById("chat-input") as HTMLInputElement | null;
-    const claim = chatInput?.value.trim() ?? "";
-    if (!claim || !currentIndexId) return;
-    if (chatInput) chatInput.value = "";
-    handleVerification(claim);
+    void startIndexing();
   });
 
-  // Settings toggle
-  const settingsBtn = document.getElementById("settings-toggle-btn");
-  const settingsContent = document.getElementById("settings-content");
-  settingsBtn?.addEventListener("click", () => {
-    const open = settingsBtn.classList.toggle("open");
-    settingsContent?.classList.toggle("hidden", !open);
+  // Composer + examples
+  setupComposer();
+  updateComposer();
+  renderTopbar(null);
+
+  // Clear
+  $("clear-btn").addEventListener("click", () => {
+    claimsEl().replaceChildren();
+    claimCounter = 0;
+    updateEmptyState();
+    announce("Claims cleared.");
   });
 
-  // Confirm dialog close on backdrop click
-  const dialog = document.getElementById("confirm-dialog");
-  dialog?.addEventListener("click", (e) => {
-    if (e.target === dialog) dialog.classList.remove("dialog--visible");
+  // Delete dialog
+  const dialog = $<HTMLDialogElement>("confirm-dialog");
+  $("dialog-cancel").addEventListener("click", () => dialog.close("cancel"));
+  $("dialog-confirm").addEventListener("click", () => dialog.close("confirm"));
+  dialog.addEventListener("click", (e) => { if (e.target === dialog) dialog.close("cancel"); });
+  dialog.addEventListener("close", () => {
+    const target = deleteTarget;
+    deleteTarget = null;
+    if (!target) return;
+    if (dialog.returnValue === "confirm") {
+      void doDelete(target.id).then(() => {
+        ($("indexes-list").querySelector<HTMLElement>(".repo-select") ?? $("repo-url")).focus();
+      });
+    } else if (document.contains(target.trigger)) {
+      target.trigger.focus();
+    }
   });
 
-  // Health check
-  checkHealth();
-  setInterval(checkHealth, 30_000);
+  // Drawer
+  $("menu-btn").addEventListener("click", openDrawer);
+  $("sidebar-close").addEventListener("click", () => closeDrawer());
+  $("scrim").addEventListener("click", () => closeDrawer());
+  narrow.addEventListener("change", () => { if (!narrow.matches) closeDrawer(false); });
+  document.addEventListener("keydown", trapDrawerFocus);
 
-  // Load indexes
-  loadIndexes();
+  // Keyboard shortcuts
+  document.addEventListener("keydown", (e: KeyboardEvent) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      const input = $<HTMLTextAreaElement>("chat-input");
+      if (!input.disabled) input.focus();
+      else showToast("Select a repository to start verifying.", "info");
+    }
+    if (e.key === "Escape") {
+      if (isDrawerOpen()) { closeDrawer(); return; }
+      const input = document.getElementById("chat-input");
+      if (input === document.activeElement) input?.blur();
+    }
+  });
 
-  // Show welcome
-  showWelcomeMessage();
+  // Health + repositories
+  void checkHealth();
+  setInterval(() => void checkHealth(), 30_000);
+  void loadIndexes();
+  updateEmptyState();
 });
